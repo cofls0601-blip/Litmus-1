@@ -8,6 +8,7 @@ import traceback
 from urllib.parse import quote, quote_plus
 import html as html_lib
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
@@ -161,6 +162,11 @@ def mask_secrets(text, *secrets):
         for form in {secret, quote(secret, safe=""), quote_plus(secret, safe="")}:
             masked = masked.replace(form, "***")
     return masked
+
+
+def perf_log(message):
+    """속도 점검용 로그. Streamlit Cloud의 Manage app → 로그에 '[성능]'으로 찍힙니다."""
+    print(f"[성능] {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
 
 
 def clean_whitespace(text):
@@ -417,6 +423,7 @@ def link_app_input(frame, rows, mfds_key, hira_key):
        (예: '아토젯 정 10/10mg [1TAB]' = '아토젯정10/10밀리그램'). 성분명이 있으면 성분도 같아야 함
     4) 나머지는 후보를 보여 주고 약사가 고름: 보험코드로 찾은 품목 → 이름이 들어간 품목 → 성분이 같은 품목 순
     """
+    reset_hira_breaker()  # 심평원 장애 판단은 이 연결 작업에서 새로 시작 (v4.8.5)
     name_index = product_name_index(rows)
     key_index = None  # 표기를 정리한 이름·함량으로 찾을 일이 생길 때 한 번만 만듭니다
     by_ingredient = None  # 성분으로 찾을 일이 생길 때 한 번만 만듭니다
@@ -478,6 +485,9 @@ def link_app_input(frame, rows, mfds_key, hira_key):
                        for r in link["후보"]]
         links.append(link)
     save_json_cache(CACHE_DETAIL_FILE, cache_detail)
+    if hira_breaker_state()["down"]:  # 장애로 생략한 호출마다 경고가 쌓이지 않게 한 번만
+        errors[:] = [HIRA_OUTAGE_WARNING] + [error for error in errors if "심평원 API 장애로 호출 생략" not in error]
+    errors[:] = [mask_secrets(error, mfds_key, hira_key) for error in errors]  # 화면 경고에 인증키가 찍히지 않게
     return links, errors
 
 
@@ -1101,10 +1111,72 @@ def _parse_response_items(resp, api_name):
     return _items_from_body(body)
 
 
+# ── 심평원 API 장애 대응 ─────────────────────────────────────────────
+# C: 심평원 응답 대기 시간(초). 장애 때 실패하는 호출 하나가 오래 붙잡지 않도록 30초에서 줄였습니다.
+HIRA_TIMEOUT = 15
+# B: 심평원 서버 오류가 이 횟수만큼 연달아 나면, 그 조회에서는 심평원 호출을 멈춥니다.
+HIRA_OUTAGE_THRESHOLD = 3
+HIRA_OUTAGE_WARNING = "심평원 API 장애로 약가·약효분류·성분약효 일부를 가져오지 못했습니다. 잠시 후 다시 조회하세요."
+# 상태는 화면을 보는 사람(스레드)마다 따로 둡니다. 여러 사람이 동시에 써도 서로의 장애 판단에 섞이지 않습니다.
+_HIRA_STATE = threading.local()
+
+
+class HiraOutage(requests.RequestException):
+    """심평원 장애로 판단해 호출 자체를 생략했음을 알리는 예외. 기존 except requests.RequestException에서 함께 처리됩니다."""
+
+
+def reset_hira_breaker():
+    _HIRA_STATE.consecutive = 0
+    _HIRA_STATE.down = False
+    _HIRA_STATE.calls = 0
+    _HIRA_STATE.skipped = 0
+
+
+def hira_breaker_state():
+    return {
+        "down": getattr(_HIRA_STATE, "down", False),
+        "calls": getattr(_HIRA_STATE, "calls", 0),
+        "skipped": getattr(_HIRA_STATE, "skipped", 0),
+    }
+
+
+def is_hira_server_error(exc):
+    """심평원 서버 쪽 문제(연결 실패·시간 초과·5xx·DB 연결 부족 등)인지 판단합니다. 결과 없음이나 4xx는 아닙니다."""
+    if isinstance(exc, HiraOutage):
+        return False
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return status is None or status >= 500
+    text = str(exc)
+    return any(word in text for word in ("ResourceLimitException", "weblogic", "Internal Server Error"))
+
+
+def hira_request(url, query, api_name):
+    """심평원 호출 공통 경로: 대기 시간 제한(C)과 연속 서버 오류 시 호출 중단(B)."""
+    if getattr(_HIRA_STATE, "down", False):
+        _HIRA_STATE.skipped = getattr(_HIRA_STATE, "skipped", 0) + 1
+        raise HiraOutage("심평원 API 장애로 호출 생략")
+    _HIRA_STATE.calls = getattr(_HIRA_STATE, "calls", 0) + 1
+    try:
+        items = _parse_response_items(requests.get(url, params=query, timeout=HIRA_TIMEOUT), api_name)
+    except (requests.RequestException, ValueError, ET.ParseError) as exc:
+        if is_hira_server_error(exc):
+            _HIRA_STATE.consecutive = getattr(_HIRA_STATE, "consecutive", 0) + 1
+            if _HIRA_STATE.consecutive >= HIRA_OUTAGE_THRESHOLD:
+                _HIRA_STATE.down = True
+        else:
+            _HIRA_STATE.consecutive = 0
+        raise
+    _HIRA_STATE.consecutive = 0
+    return items
+
+
 def hira_get(service_key, params):
     query = {"serviceKey": service_key, "type": "json"}
     query.update(params)
-    return _parse_response_items(requests.get(HIRA_PRICE_URL, params=query, timeout=30), "HIRA")
+    return hira_request(HIRA_PRICE_URL, query, "HIRA")
 
 
 def parse_hira_date(value):
@@ -1240,6 +1312,7 @@ def match_prices(item_name, bar_code, service_key, call_counter, cache_code, cac
             codes9.append(barcode[3:12])
 
     found, all_cached = [], True
+    key8_server_error = False
     for key8 in keys8:
         cache_key = f"{key8}|{as_of_key}|all"
         cached = cache_code.get(cache_key)
@@ -1250,10 +1323,21 @@ def match_prices(item_name, bar_code, service_key, call_counter, cache_code, cac
             continue
         call_counter["hira"] += 1
         all_cached = False
-        try:
-            items = hira_get(service_key, {"mdsCd": key8})
-        except (requests.RequestException, ValueError) as exc:
-            errors.append(f"HIRA mdsCd={key8}: {exc}")
+        items = None
+        # A: 서버 오류면 같은 8자리 조회를 한 번만 다시 시도합니다(일시적 오류 대비).
+        for attempt in (1, 2):
+            try:
+                items = hira_get(service_key, {"mdsCd": key8})
+                break
+            except (requests.RequestException, ValueError) as exc:
+                server_error = is_hira_server_error(exc)
+                if attempt == 1 and server_error:
+                    continue
+                errors.append(f"HIRA mdsCd={key8}: {exc}")
+                if server_error or isinstance(exc, HiraOutage):
+                    key8_server_error = True
+                break
+        if items is None:
             continue
         exact = [it for it in items if mdscd_key8(it.get("mdsCd")) == key8]
         picked = effective_items_by_code(exact, as_of_date)
@@ -1262,7 +1346,9 @@ def match_prices(item_name, bar_code, service_key, call_counter, cache_code, cac
         found.extend(picked)
 
     # 8자리 조회로 하나도 못 찾았을 때만, 바코드에서 얻은 9자리 코드로 정확 조회를 시도합니다.
-    if not found:
+    # A: 단, 8자리 조회가 서버 오류로 실패했다면(다시 시도 포함) 바코드별 9자리 조회는 건너뛰고 제품명 조회만 합니다.
+    #    정상 응답인데 결과가 없을 때만 9자리 조회로 넘어갑니다.
+    if not found and not key8_server_error:
         for code9 in codes9:
             cache_key = f"{code9}|{as_of_key}|code9"
             cached = cache_code.get(cache_key)
@@ -1477,7 +1563,7 @@ def fetch_detail(item_seq, service_key, call_counter, cache_detail, wanted_extra
 def hira_cmpn_get(service_key, params):
     query = {"serviceKey": service_key, "numOfRows": 100, "pageNo": 1}
     query.update(params)
-    return _parse_response_items(requests.get(HIRA_CMPN_URL, params=query, timeout=30), "HIRA 성분약효")
+    return hira_request(HIRA_CMPN_URL, query, "HIRA 성분약효")
 
 
 def get_component_info(meft_div_no, gnl_nm_cd, service_key, call_counter, cache_cmpn, errors):
@@ -2091,15 +2177,19 @@ def load_permitted_drugs(mfds_key, data_dir_string, cache_day, force_refresh_tok
         except (OSError, json.JSONDecodeError):
             cache_is_fresh = False
 
+    started = time.perf_counter()
     if cache_is_fresh:
         with list_file.open("r", encoding="utf-8-sig", newline="") as file:
-            return list(csv.DictReader(file))
+            rows_from_file = list(csv.DictReader(file))
+        perf_log(f"허가목록: 오늘 저장된 파일에서 읽음 {len(rows_from_file):,}건, {time.perf_counter() - started:.1f}초")
+        return rows_from_file
 
     if not mfds_key:
         raise ValueError("오늘 날짜의 허가목록 캐시가 없습니다. 식약처 인증키를 입력해야 허가목록을 갱신할 수 있습니다.")
 
     # 이어받기: 같은 날 수집하다 멈춘 임시 파일이 있으면 받은 페이지는 건너뜁니다.
     pages, total_count = load_list_resume(temp_file, cache_day)
+    resumed_pages = len(pages)
 
     progress = st.progress(0, text="식약처 허가목록을 수집하는 중입니다…")
     if 1 not in pages or total_count is None:
@@ -2134,6 +2224,7 @@ def load_permitted_drugs(mfds_key, data_dir_string, cache_day, force_refresh_tok
             if count % LIST_TEMP_SAVE_EVERY == 0:
                 save_list_resume(temp_file, cache_day, pages, total_count)
     if failures:
+        perf_log(f"허가목록: 수집 실패 페이지 {len(failures)}개, {time.perf_counter() - started:.1f}초")
         save_list_resume(temp_file, cache_day, pages, total_count)
         progress.empty()
         failed = ", ".join(str(page) for page, _ in sorted(failures, key=lambda pair: pair[0])[:10])
@@ -2143,6 +2234,10 @@ def load_permitted_drugs(mfds_key, data_dir_string, cache_day, force_refresh_tok
         )
     progress.empty()
     all_rows = [row for page in sorted(pages) for row in pages[page]]
+    perf_log(
+        f"허가목록: 식약처에서 수집 {len(all_rows):,}건, {len(pages)}페이지"
+        f"(이어받은 페이지 {resumed_pages}), {time.perf_counter() - started:.1f}초"
+    )
 
     with list_file.open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=LIST_CSV_FIELDS, extrasaction="ignore")
@@ -2490,7 +2585,13 @@ def lookup_selected(rows, mfds_key, hira_key, wanted_extras, as_of_date, group_l
     output = []
     reference_items = []
     progress = st.progress(0, text="조회 중입니다…")
+    lookup_started = time.perf_counter()
+    reset_hira_breaker()
+    perf_log(f"조회 시작: {len(rows)}개 품목")
     for index, row in enumerate(rows, start=1):
+        item_started = time.perf_counter()
+        calls_before = dict(call_counter)
+        hira_before = hira_breaker_state()
         item_seq = row.get("ITEM_SEQ", "")
         item_name = clean_whitespace(row.get("ITEM_NAME", ""))
         entp_name = clean_whitespace(row.get("ENTP_NAME", ""))
@@ -2607,7 +2708,14 @@ def lookup_selected(rows, mfds_key, hira_key, wanted_extras, as_of_date, group_l
             ],
         })
         progress.progress(index / len(rows), text=f"조회 중: {index}/{len(rows)}")
+        perf_log(
+            f"조회 {index}/{len(rows)} {item_name} (품목코드 {item_seq}): {time.perf_counter() - item_started:.1f}초, "
+            f"심평원 호출 {hira_breaker_state()['calls'] - hira_before['calls']}회"
+            f"(장애로 생략 {hira_breaker_state()['skipped'] - hira_before['skipped']}회), "
+            f"식약처 호출 {call_counter['mfds'] - calls_before.get('mfds', 0)}회"
+        )
     progress.empty()
+    saving_started = time.perf_counter()
     save_json_cache(CACHE_CODE_FILE, cache_code)
     save_json_cache(CACHE_NAME_FILE, cache_name)
     save_json_cache(CACHE_DETAIL_FILE, cache_detail)
@@ -2615,6 +2723,17 @@ def lookup_selected(rows, mfds_key, hira_key, wanted_extras, as_of_date, group_l
     save_json_cache(CACHE_MEFT_FILE, cache_meft)
     save_json_cache(CACHE_CMPN_FILE, cache_cmpn)
     save_json_cache(CACHE_PILL_FILE, cache_pill)
+    hira_final = hira_breaker_state()
+    if hira_final["down"]:
+        # B: 호출을 생략한 항목마다 경고가 쌓이지 않도록, 생략 경고는 지우고 장애 경고를 맨 앞에 한 번만 둡니다.
+        errors[:] = [HIRA_OUTAGE_WARNING] + [error for error in errors if "심평원 API 장애로 호출 생략" not in error]
+    perf_log(
+        f"조회 끝: {len(rows)}개 품목, 전체 {time.perf_counter() - lookup_started:.1f}초"
+        f"(캐시 저장 {time.perf_counter() - saving_started:.1f}초), "
+        f"심평원 호출 {hira_final['calls']}회(장애로 생략 {hira_final['skipped']}회"
+        f"{', 장애 판단으로 중단' if hira_final['down'] else ''}), "
+        f"식약처 호출 {call_counter['mfds']}회, API 경고 {len(errors)}건"
+    )
     errors[:] = [mask_secrets(error, mfds_key, hira_key) for error in errors]
     reference_bundle = {
         "schema_version": "1.5",
@@ -2677,6 +2796,7 @@ def check_dur(rows, mfds_key, dur_indices, cache_detail, call_counter, errors):
     return pd.DataFrame(result_rows, columns=columns)
 
 
+RERUN_STARTED = time.perf_counter()  # 화면 다시 그리기 시간 측정 시작(스크립트는 매번 처음부터 다시 실행됩니다)
 st.set_page_config(
     page_title="의약품 통합 조회",
     page_icon="💊",
@@ -2968,7 +3088,7 @@ def section_header(step, title):
         unsafe_allow_html=True,
     )
 
-APP_VERSION = "2026-11-25 · 파일로 품목 추가에서 직접 찾기"
+APP_VERSION = "2026-12-01 · v4.8.5 심평원 장애 대응 + 직접 찾기"
 NEEDED_EXTRAS_VERSION = "2026-10-26d"  # 이 app.py와 함께 써야 하는 comparison_extras.py 버전  # 올린 파일이 실제로 반영됐는지 사이드바에서 확인합니다
 
 with st.sidebar:
@@ -3549,3 +3669,7 @@ if st.session_state.last_result is not None:
         with st.expander(f"API 경고/오류 {len(st.session_state.last_errors)}건"):
             for error in st.session_state.last_errors:
                 st.warning(mask_secrets(error, mfds_key, hira_key))
+
+# 화면을 끝까지 다시 그린 시간. (조회 버튼을 누른 회차에는 조회 시간이 포함됩니다.)
+_shown = len(st.session_state.last_result) if st.session_state.get("last_result") is not None else 0
+perf_log(f"화면 갱신: {time.perf_counter() - RERUN_STARTED:.2f}초 (결과 {_shown}개 표시 중)")
